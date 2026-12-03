@@ -13,6 +13,13 @@ final class PlaybackRecoveryTests: XCTestCase {
         XCTAssertEqual(recovery.confirmedElapsed, 2)
     }
 
+    func testSparseRecordedFramesAdvanceTimelineWhenRecorderOmitsPlaybackClock() {
+        var recovery = PlaybackRecovery(now: 0, duration: 120)
+        _ = recovery.observe(now: 1, mediaTime: 0, pictures: 1, state: .playing)
+        let nextFrame = recovery.observe(now: 7, mediaTime: 0, pictures: 2, state: .playing)
+        XCTAssertEqual(nextFrame.progress, 6)
+    }
+
     func testStallResumesFromDisplayedFrameInsteadOfAdvancingClock() {
         var recovery = PlaybackRecovery(now: 0, duration: 120)
         _ = recovery.observe(now: 2, mediaTime: 2, pictures: 20, state: .playing)

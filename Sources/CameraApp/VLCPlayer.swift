@@ -41,16 +41,18 @@ enum LiveVideoState { case buffering, playing }
     private weak var view: NSView?
     private var monitor: Timer?
     private var recordingURL: URL?
+    private var recordingClock: RecordingClock = .utc
     private var recovery: PlaybackRecovery?
     private var streams: PlaybackStreamSelection?
     private var liveStreams: LiveStreamSelection?
-    private var liveBufferMode: LiveBufferMode = .smooth
+    private var liveBufferMode: LiveBufferMode = .responsive
     @Published private(set) var isActive = false
     @Published private(set) var isPaused = false
     @Published private(set) var isBuffering = false
     @Published private(set) var streamQuality: StreamQuality = .main
     var onRecovery: ((Int) -> Void)?
     var onResumed: (() -> Void)?
+    var onBuffering: (() -> Void)?
     var onPlaybackTime: ((TimeInterval) -> Void)?
     var onCompleted: (() -> Void)?
     var onFailure: (() -> Void)?
@@ -73,19 +75,20 @@ enum LiveVideoState { case buffering, playing }
         self.view = nil
     }
 
-    @discardableResult func play(_ url: URL, recoverRecording: Bool = false,
+    @discardableResult func play(_ url: URL, recoverRecording: Bool = false, clock: RecordingClock = .utc,
                                  cacheMilliseconds: Int = 3_000) -> Bool {
         monitor?.invalidate()
         monitor = nil
         recordingURL = recoverRecording ? url : nil
-        streams = recoverRecording ? PlaybackStreamSelection(main: url) : nil
+        recordingClock = clock
+        streams = recoverRecording ? PlaybackStreamSelection(main: url, clock: clock) : nil
         liveStreams = nil
         streamQuality = .main
         if !recoverRecording {
-            onPlaybackTime = nil; onRecovery = nil; onResumed = nil; onCompleted = nil; onFailure = nil; onStreamQuality = nil; onLiveState = nil
+            onPlaybackTime = nil; onRecovery = nil; onResumed = nil; onBuffering = nil; onCompleted = nil; onFailure = nil; onStreamQuality = nil; onLiveState = nil
         }
         recovery = recoverRecording ? PlaybackRecovery(now: ProcessInfo.processInfo.systemUptime,
-                                                       duration: RecordingPlayback.duration(url)) : nil
+                                                       duration: RecordingPlayback.duration(url, clock: clock)) : nil
         isPaused = false
         let started = start(url, cacheMilliseconds: cacheMilliseconds)
         isActive = started
@@ -100,12 +103,14 @@ enum LiveVideoState { case buffering, playing }
         return started
     }
 
-    @discardableResult func playLive(main: URL, sub: URL?, bufferMode: LiveBufferMode = .smooth) -> Bool {
+    @discardableResult func playLive(main: URL, sub: URL?, bufferMode: LiveBufferMode = .responsive) -> Bool {
         var selection = LiveStreamSelection(main: main, sub: sub)
         var started = play(selection.url, cacheMilliseconds: bufferMode.initialCacheMilliseconds)
         if !started && sub != nil {
-            _ = selection.retry(attempt: 1)
-            started = play(selection.url, cacheMilliseconds: bufferMode.initialCacheMilliseconds)
+            for _ in 1...2 where !started {
+                _ = selection.retry(after: .failed)
+                started = play(selection.url, cacheMilliseconds: bufferMode.initialCacheMilliseconds)
+            }
         }
         guard started else { stop(); return false }
         liveStreams = selection
@@ -165,12 +170,12 @@ enum LiveVideoState { case buffering, playing }
             }
             switch update.action {
             case .none:
-                if (state == .buffering || state == .opening || update.frameStalled) && !isBuffering {
+                if update.progress == nil && (state == .buffering || state == .opening || update.frameStalled) && !isBuffering {
                     isBuffering = true
                     onLiveState?(.buffering)
                 }
             case let .retry(_, attempt, _):
-                let nextURL = liveStreams.retry(attempt: attempt)
+                let nextURL = liveStreams.retry(after: state)
                 if streamQuality != liveStreams.quality {
                     streamQuality = liveStreams.quality
                     onStreamQuality?(streamQuality)
@@ -217,7 +222,11 @@ enum LiveVideoState { case buffering, playing }
         if update.resumed { onResumed?() }
         switch update.action {
         case .none:
-            if engineState == .buffering || engineState == .opening || update.frameStalled { isBuffering = !isPaused }
+            if !isPaused && update.progress == nil &&
+                (engineState == .buffering || engineState == .opening || update.frameStalled) && !isBuffering {
+                isBuffering = true
+                onBuffering?()
+            }
         case let .retry(elapsed, attempt, cache):
             if engineState == .ended && streamQuality == .sub { streams?.rejectSubstream() }
             let nextURL: URL?
@@ -228,7 +237,7 @@ enum LiveVideoState { case buffering, playing }
                     streamQuality = selection.quality
                     onStreamQuality?(streamQuality)
                 }
-            } else { nextURL = elapsed == 0 ? original : RecordingPlayback.resume(original, elapsedSeconds: elapsed) }
+            } else { nextURL = elapsed == 0 ? original : RecordingPlayback.resume(original, elapsedSeconds: elapsed, clock: recordingClock) }
             guard let nextURL else {
                 let failure = onFailure
                 stop()
@@ -259,6 +268,7 @@ enum LiveVideoState { case buffering, playing }
         monitor?.invalidate()
         monitor = nil
         recordingURL = nil
+        recordingClock = .utc
         recovery = nil
         streams = nil
         liveStreams = nil
@@ -267,6 +277,7 @@ enum LiveVideoState { case buffering, playing }
         isBuffering = false
         onRecovery = nil
         onResumed = nil
+        onBuffering = nil
         onPlaybackTime = nil
         onCompleted = nil
         onFailure = nil

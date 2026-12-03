@@ -229,7 +229,7 @@ struct ContentView: View {
                             DatePicker("From", selection: Binding(get: { state.startDate }, set: { state.setStartDate($0) }), displayedComponents: .date)
                                 .datePickerStyle(.graphical)
                             DatePicker("To", selection: Binding(get: { state.endDate }, set: { state.setEndDate($0) }),
-                                       in: state.startDate...(Calendar.current.date(byAdding: .day, value: 6, to: state.startDate) ?? state.startDate),
+                                       in: state.startDate...(state.recordingClock.calendar.date(byAdding: .day, value: 6, to: state.startDate) ?? state.startDate),
                                        displayedComponents: .date)
                                 .datePickerStyle(.graphical)
                         }
@@ -237,6 +237,7 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     .padding(18)
+                    .environment(\.timeZone, state.recordingClock.displayTimeZone)
                     .background(Color(nsColor: .windowBackgroundColor))
                 }
                 Button("Search") {
@@ -269,6 +270,7 @@ struct ContentView: View {
             }
             .padding(.horizontal, 14)
             RecordingTimelineView(start: state.startDate, end: state.timelineEnd, recordings: state.recordings,
+                                  timeZone: state.recordingClock.displayTimeZone,
                                   selectedTime: $state.selectedTime, onSeek: { state.play(at: $0) })
                 .padding(.horizontal, 14)
                 .padding(.bottom, 14)
@@ -276,9 +278,13 @@ struct ContentView: View {
     }
 
     private var dateRangeLabel: String {
-        let start = state.startDate.formatted(date: .abbreviated, time: .omitted)
-        if Calendar.current.isDate(state.startDate, inSameDayAs: state.endDate) { return start }
-        return "\(start) – \(state.endDate.formatted(date: .abbreviated, time: .omitted))"
+        let formatter = DateFormatter()
+        formatter.timeZone = state.recordingClock.displayTimeZone
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .none
+        let start = formatter.string(from: state.startDate)
+        if state.recordingClock.calendar.isDate(state.startDate, inSameDayAs: state.endDate) { return start }
+        return "\(start) – \(formatter.string(from: state.endDate))"
     }
 
     private func newDevice(host: String = "") -> Recorder {

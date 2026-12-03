@@ -8,6 +8,12 @@ public struct Camera: Codable, Hashable, Identifiable {
     public let channelNumber: Int
 }
 
+public enum RecordingTimeSetting: String, Codable, CaseIterable {
+    case automatic
+    case standardUTC
+    case recorderLocal
+}
+
 public struct Recorder: Codable, Hashable, Identifiable {
     public let id: String
     public let name: String
@@ -17,6 +23,8 @@ public struct Recorder: Codable, Hashable, Identifiable {
     public let rtspPort: Int
     public let useHTTPS: Bool
     public let cameras: [Camera]
+    public var recordingTimeSetting: RecordingTimeSetting? = nil
+    public var recordingTimeZoneID: String? = nil
 }
 
 public enum StreamQuality: Int, Hashable {
@@ -91,11 +99,12 @@ public enum RecordingTimeline {
 public struct PlaybackStreamSelection {
     public private(set) var quality: StreamQuality = .main
     private let main: URL
+    private let clock: RecordingClock
     private var recordedSubstream: URL?
     private var substreamRejected = false
     private var substreamDisplayedFrame = false
 
-    public init(main: URL) { self.main = main }
+    public init(main: URL, clock: RecordingClock = .utc) { self.main = main; self.clock = clock }
 
     public mutating func setRecordedSubstream(_ url: URL) {
         guard !substreamRejected else { return }
@@ -120,10 +129,10 @@ public struct PlaybackStreamSelection {
         }
         let source = quality == .sub ? (recordedSubstream ?? main) : main
         if elapsed == 0 { return source }
-        if let resumed = RecordingPlayback.resume(source, elapsedSeconds: elapsed) { return resumed }
+        if let resumed = RecordingPlayback.resume(source, elapsedSeconds: elapsed, clock: clock) { return resumed }
         if quality == .sub {
             rejectSubstream()
-            return RecordingPlayback.resume(main, elapsedSeconds: elapsed)
+            return RecordingPlayback.resume(main, elapsedSeconds: elapsed, clock: clock)
         }
         return nil
     }
@@ -133,7 +142,8 @@ public struct LiveStreamSelection {
     public private(set) var quality: StreamQuality
     private let main: URL
     private let sub: URL?
-    private var displayedFrameSinceRetry = false
+    private var displayedSubstreamFrame = false
+    private var consecutiveFailures = 0
 
     public init(main: URL, sub: URL?) {
         self.main = main
@@ -143,40 +153,44 @@ public struct LiveStreamSelection {
 
     public var url: URL { quality == .sub ? (sub ?? main) : main }
 
-    public mutating func displayedFrame() { displayedFrameSinceRetry = true }
+    public mutating func displayedFrame() {
+        if quality == .sub {
+            displayedSubstreamFrame = true
+            consecutiveFailures = 0
+        }
+    }
 
-    public mutating func retry(attempt: Int) -> URL {
-        if quality == .sub && (!displayedFrameSinceRetry || attempt >= 2) { quality = .main }
-        displayedFrameSinceRetry = false
+    public mutating func retry(after state: PlaybackEngineState) -> URL {
+        if quality == .sub && !displayedSubstreamFrame {
+            switch state {
+            case .failed, .stopped, .ended:
+                consecutiveFailures += 1
+                if consecutiveFailures >= 2 { quality = .main }
+            default:
+                consecutiveFailures = 0
+            }
+        }
         return url
     }
 }
 
 public enum RecordingPlayback {
-    public static func duration(_ url: URL) -> TimeInterval? {
+    public static func duration(_ url: URL, clock: RecordingClock = .utc) -> TimeInterval? {
         guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               let start = items.first(where: { $0.name.lowercased() == "starttime" })?.value,
               let end = items.first(where: { $0.name.lowercased() == "endtime" })?.value else { return nil }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = TimeZone(secondsFromGMT: 0)
-        format.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-        guard let from = format.date(from: start), let through = format.date(from: end), through > from else { return nil }
+        guard let from = clock.parsePlaybackString(start), let through = clock.parsePlaybackString(end), through > from else { return nil }
         return through.timeIntervalSince(from)
     }
 
-    public static func resume(_ url: URL, elapsedSeconds: TimeInterval) -> URL? {
+    public static func resume(_ url: URL, elapsedSeconds: TimeInterval, clock: RecordingClock = .utc) -> URL? {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               var items = parts.queryItems,
               let start = items.first(where: { $0.name.lowercased() == "starttime" })?.value,
               let end = items.first(where: { $0.name.lowercased() == "endtime" })?.value else { return nil }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.timeZone = TimeZone(secondsFromGMT: 0)
-        format.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-        guard let from = format.date(from: start), let through = format.date(from: end),
+        guard let from = clock.parsePlaybackString(start), let through = clock.parsePlaybackString(end),
               elapsedSeconds > 0, from.addingTimeInterval(elapsedSeconds + 2) < through else { return nil }
-        let resumed = format.string(from: from.addingTimeInterval(elapsedSeconds))
+        let resumed = clock.playbackString(from: from.addingTimeInterval(elapsedSeconds))
         items = items.map { $0.name.lowercased() == "starttime" ? URLQueryItem(name: $0.name, value: resumed) : $0 }
         parts.queryItems = items
         return parts.url
@@ -352,16 +366,13 @@ public enum RecordingSearch {
     }
 
     public static func request(channel: Int, start: Date, end: Date, position: Int = 0,
-                               quality: StreamQuality = .main) -> Data {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)!
+                               quality: StreamQuality = .main, clock: RecordingClock = .utc) -> Data {
         let xml = """
         <?xml version="1.0" encoding="utf-8"?>
         <CMSearchDescription>
         <searchID>\(UUID().uuidString)</searchID>
         <trackIDList><trackID>\(channel * 100 + quality.rawValue)</trackID></trackIDList>
-        <timeSpanList><timeSpan><startTime>\(formatter.string(from: start))</startTime><endTime>\(formatter.string(from: end))</endTime></timeSpan></timeSpanList>
+        <timeSpanList><timeSpan><startTime>\(clock.searchString(from: start))</startTime><endTime>\(clock.searchString(from: end))</endTime></timeSpan></timeSpanList>
         <maxResults>100</maxResults>
         <searchResultPosition>\(max(0, position))</searchResultPosition>
         <metadataList><metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor></metadataList>
@@ -370,8 +381,8 @@ public enum RecordingSearch {
         return Data(xml.utf8)
     }
 
-    public static func parse(_ data: Data) throws -> [Recording] {
-        let delegate = SearchParser()
+    public static func parse(_ data: Data, clock: RecordingClock = .utc) throws -> [Recording] {
+        let delegate = SearchParser(clock: clock)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         guard parser.parse() else { throw ParseError.invalidXML }
@@ -381,6 +392,8 @@ public enum RecordingSearch {
 }
 
 private final class SearchParser: NSObject, XMLParserDelegate {
+    private let clock: RecordingClock
+    init(clock: RecordingClock) { self.clock = clock; super.init() }
     var recordings: [Recording] = []
     var isResponseStatus = false
     private var statusString = ""
@@ -437,9 +450,7 @@ private final class SearchParser: NSObject, XMLParserDelegate {
                 else if descriptor.contains("timing") || descriptor.contains("continuous") { kind = .continuous }
                 else { kind = .unknown }
             case "searchMatchItem":
-                let formatter = ISO8601DateFormatter()
-                formatter.formatOptions = [.withInternetDateTime]
-                if let from = formatter.date(from: start), let to = formatter.date(from: end), let url = URL(string: uri) {
+                if let from = clock.parseSearchString(start), let to = clock.parseSearchString(end), let url = URL(string: uri) {
                     recordings.append(Recording(start: from, end: to, playbackURI: url, kind: kind))
                 }
                 insideMatch = false

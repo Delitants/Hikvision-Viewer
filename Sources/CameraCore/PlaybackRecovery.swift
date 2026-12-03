@@ -56,7 +56,7 @@ public struct PlaybackRecovery {
         }
         previousMediaTime = mediaTime
         if advanced {
-            if sawFrame && now - lastFrameAt <= 3 { frameClock += max(0, now - lastFrameAt) }
+            if sawFrame { frameClock += max(0, min(12, now - lastFrameAt)) }
             if now - lastFrameAt > 5 { stableSince = nil }
             stableSince = stableSince ?? now
             lastFrameAt = now

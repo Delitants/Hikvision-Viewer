@@ -16,6 +16,8 @@ struct DeviceEditorSheet: View {
     @State private var httpPort: String
     @State private var rtspPort: String
     @State private var useHTTPS: Bool
+    @State private var recordingTimeSetting: RecordingTimeSetting
+    @State private var recordingTimeZoneID: String
     @State private var cameras: [CameraDraft]
 
     init(recorder: Recorder, onSave: @escaping (Recorder) -> Void, onCancel: @escaping () -> Void) {
@@ -28,6 +30,8 @@ struct DeviceEditorSheet: View {
         _httpPort = State(initialValue: String(recorder.httpPort))
         _rtspPort = State(initialValue: String(recorder.rtspPort))
         _useHTTPS = State(initialValue: recorder.useHTTPS)
+        _recordingTimeSetting = State(initialValue: recorder.recordingTimeSetting ?? .automatic)
+        _recordingTimeZoneID = State(initialValue: recorder.recordingTimeZoneID ?? TimeZone.current.identifier)
         _cameras = State(initialValue: recorder.cameras.map {
             CameraDraft(id: $0.id, name: $0.name, number: String($0.channelNumber))
         })
@@ -37,7 +41,8 @@ struct DeviceEditorSheet: View {
         !host.trimmingCharacters(in: .whitespaces).isEmpty &&
         (1...65535).contains(Int(httpPort) ?? 0) && (1...65535).contains(Int(rtspPort) ?? 0) &&
         !cameras.isEmpty && cameras.allSatisfy { (1...999).contains(Int($0.number) ?? 0) } &&
-        Set(cameras.compactMap { Int($0.number) }).count == cameras.count
+        Set(cameras.compactMap { Int($0.number) }).count == cameras.count &&
+        (recordingTimeSetting != .recorderLocal || TimeZone(identifier: recordingTimeZoneID) != nil)
     }
 
     var body: some View {
@@ -50,6 +55,15 @@ struct DeviceEditorSheet: View {
                 Toggle("Use HTTPS for recording search", isOn: $useHTTPS)
                 TextField("HTTP(S) port", text: $httpPort)
                 TextField("RTSP port", text: $rtspPort)
+                Picker("Recording timestamps", selection: $recordingTimeSetting) {
+                    Text("Automatic").tag(RecordingTimeSetting.automatic)
+                    Text("Standard UTC").tag(RecordingTimeSetting.standardUTC)
+                    Text("Recorder local clock").tag(RecordingTimeSetting.recorderLocal)
+                }
+                if recordingTimeSetting == .recorderLocal {
+                    TextField("Recorder time zone", text: $recordingTimeZoneID)
+                        .help("Enter a time zone such as Pacific/Honolulu. This keeps playback dates aligned if this Mac changes time zone.")
+                }
             }
             HStack {
                 Text("Cameras").font(.headline)
@@ -87,10 +101,13 @@ struct DeviceEditorSheet: View {
                         guard let number = Int(row.number) else { return nil }
                         return Camera(id: row.id, recorderID: recorder.id, name: row.name, channelNumber: number)
                     }
-                    onSave(Recorder(id: recorder.id, name: name.isEmpty ? host : name,
-                                    host: host.trimmingCharacters(in: .whitespaces), username: username,
-                                    httpPort: Int(httpPort) ?? 80, rtspPort: Int(rtspPort) ?? 554,
-                                    useHTTPS: useHTTPS, cameras: entries))
+                    var updated = Recorder(id: recorder.id, name: name.isEmpty ? host : name,
+                                           host: host.trimmingCharacters(in: .whitespaces), username: username,
+                                           httpPort: Int(httpPort) ?? 80, rtspPort: Int(rtspPort) ?? 554,
+                                           useHTTPS: useHTTPS, cameras: entries)
+                    updated.recordingTimeSetting = recordingTimeSetting
+                    updated.recordingTimeZoneID = recordingTimeSetting == .recorderLocal ? recordingTimeZoneID : nil
+                    onSave(updated)
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!valid)

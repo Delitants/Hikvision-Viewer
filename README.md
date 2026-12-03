@@ -14,9 +14,11 @@ This preview may ask for recorder passwords again after an update.
 
 This preview is not Apple notarized. If macOS blocks its first launch, follow [Apple's Open Anyway instructions](https://support.apple.com/en-us/102445) after checking that you downloaded it from this repository.
 
-Choose a camera for live view. Single and **Four cameras** both use the lower-bandwidth substream by default. Use **Main** for full-quality live video; the app also falls back to main when a substream does not play. **Smooth** buffers more live video and may smooth short connection hiccups; choose **Low delay** when a shorter live delay matters more. The status line changes from Connecting to Live when video appears and reports buffering if the picture stalls. For playback, choose a camera, open **Recordings**, select one day or a range of up to seven days in the calendar, and click **Search**. The timeline shows available footage. Click a time to play, drag to move through the recording, or use the zoom buttons and mouse wheel. You can also open a local video file.
+Choose a camera for live view. Single and **Four cameras** both start with the lower-bandwidth substream and **Low delay** buffering. Use **Main** for full-quality live video, or **Smooth** to buffer more video. If a substream fails to open, the app tries main; slow starts and stalls reconnect on the substream. The status line changes from Connecting to Live when video appears and reports buffering if the picture stalls. For playback, choose a camera, open **Recordings**, select one day or a range of up to seven days in the calendar, and click **Search**. The timeline shows available footage. Click a time to play, drag to move through the recording, or use the zoom buttons and mouse wheel. You can also open a local video file.
 
 Use **Devices** to add an NVR or individual camera by address, edit its channels, or search the LAN for ONVIF devices. After connecting, **Camera Names** reads channel names from a compatible device. Playback reconnects after interruptions and can switch to a lower-bandwidth recorded substream when the recorder provides one.
+
+If the timeline differs from the camera's date and time overlay, open that device's **Settings** and choose **Recorder local clock** with its time zone.
 
 The app uses RTSP for video and Hikvision ISAPI for recording search. It does not include Hik-Connect cloud access or the other iVMS modules. It leaves iVMS-4200 unchanged.
 

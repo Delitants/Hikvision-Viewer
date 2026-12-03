@@ -14,13 +14,14 @@ enum ViewMode: String, CaseIterable, Identifiable {
     @Published var mode: ViewMode = .live
     @Published var gridCount = 1
     @Published var liveQuality: StreamQuality = .sub
-    @Published var liveBufferMode: LiveBufferMode = .smooth
+    @Published var liveBufferMode: LiveBufferMode = .responsive
     @Published var selectedTile = 0
     @Published var slots: [Camera?] = Array(repeating: nil, count: 4)
     @Published var recordings: [Recording] = []
     @Published var startDate = Calendar.current.startOfDay(for: Date())
     @Published var endDate = Calendar.current.startOfDay(for: Date())
     @Published var selectedTime = Date()
+    @Published var recordingClock: RecordingClock = .utc
     @Published var isSearching = false
     @Published var isDiscovering = false
     @Published var discoveredHosts: [String] = []
@@ -30,6 +31,7 @@ enum ViewMode: String, CaseIterable, Identifiable {
     let players: [VLCPlayer] = (0..<4).map { _ in VLCPlayer() }
     let playbackPlayer = VLCPlayer()
     private var passwords: [String: String] = [:]
+    private var recorderClocks: [String: RecordingClock] = [:]
     private var searchID = UUID()
     private var playbackID = UUID()
 
@@ -48,9 +50,12 @@ enum ViewMode: String, CaseIterable, Identifiable {
                    let imported = try? LegacyImporter.load(from: legacy) {
                     let importedCameras = Dictionary(uniqueKeysWithValues: imported.map { ($0.id, $0.cameras) })
                     recorders = recorders.map { recorder in
-                        return Recorder(id: recorder.id, name: recorder.name, host: recorder.host, username: recorder.username,
-                                        httpPort: recorder.httpPort, rtspPort: recorder.rtspPort, useHTTPS: recorder.useHTTPS,
-                                        cameras: importedCameras[recorder.id] ?? recorder.cameras)
+                        var mapped = Recorder(id: recorder.id, name: recorder.name, host: recorder.host, username: recorder.username,
+                                              httpPort: recorder.httpPort, rtspPort: recorder.rtspPort, useHTTPS: recorder.useHTTPS,
+                                              cameras: importedCameras[recorder.id] ?? recorder.cameras)
+                        mapped.recordingTimeSetting = recorder.recordingTimeSetting
+                        mapped.recordingTimeZoneID = recorder.recordingTimeZoneID
+                        return mapped
                     }
                     try persist()
                     UserDefaults.standard.set(true, forKey: "importedDigitalChannelMappingV1")
@@ -76,8 +81,9 @@ enum ViewMode: String, CaseIterable, Identifiable {
         let password = await Task.detached(priority: .userInitiated) {
             SecretStore.password(for: recorderID)
         }.value
-        if let password { passwords[recorderID] = password }
-        return password != nil
+        if let password, passwords[recorderID] == nil { passwords[recorderID] = password }
+        // The user may enter credentials while Keychain is still answering.
+        return passwords[recorderID] != nil
     }
 
     func saveCredentials(username: String, password: String, for recorder: Recorder) async throws {
@@ -89,10 +95,19 @@ enum ViewMode: String, CaseIterable, Identifiable {
         let updated = Recorder(id: recorder.id, name: recorder.name, host: recorder.host, username: username,
                                httpPort: recorder.httpPort, rtspPort: recorder.rtspPort, useHTTPS: recorder.useHTTPS,
                                cameras: recorder.cameras)
-        replace(updated)
+        var saved = updated
+        saved.recordingTimeSetting = recorder.recordingTimeSetting
+        saved.recordingTimeZoneID = recorder.recordingTimeZoneID
+        replace(saved)
     }
 
-    func updateRecorder(_ recorder: Recorder) { replace(recorder) }
+    func updateRecorder(_ recorder: Recorder) {
+        replace(recorder)
+        if selectedCamera?.recorderID == recorder.id, mode == .recordings {
+            useRecordingClock(configuredClock(for: recorder))
+            invalidateRecordings()
+        }
+    }
 
     func addDevice(_ recorder: Recorder) {
         guard !recorders.contains(where: { $0.host == recorder.host && $0.httpPort == recorder.httpPort }) else {
@@ -123,9 +138,12 @@ enum ViewMode: String, CaseIterable, Identifiable {
                 Camera(id: "manual-\(recorder.id)-\(channel.number)", recorderID: recorder.id,
                        name: channel.name, channelNumber: channel.number)
             }
-            replace(Recorder(id: current.id, name: current.name, host: current.host, username: current.username,
-                             httpPort: current.httpPort, rtspPort: current.rtspPort, useHTTPS: current.useHTTPS,
-                             cameras: cameras))
+            var updated = Recorder(id: current.id, name: current.name, host: current.host, username: current.username,
+                                   httpPort: current.httpPort, rtspPort: current.rtspPort, useHTTPS: current.useHTTPS,
+                                   cameras: cameras)
+            updated.recordingTimeSetting = current.recordingTimeSetting
+            updated.recordingTimeZoneID = current.recordingTimeZoneID
+            replace(updated)
             if selectedCamera?.recorderID == current.id {
                 let selectedNumber = selectedCamera?.channelNumber
                 selectedCamera = cameras.first(where: { $0.channelNumber == selectedNumber }) ?? cameras.first
@@ -144,6 +162,7 @@ enum ViewMode: String, CaseIterable, Identifiable {
 
     private func replace(_ recorder: Recorder) {
         guard let index = recorders.firstIndex(where: { $0.id == recorder.id }) else { return }
+        recorderClocks[recorder.id] = nil
         recorders[index] = recorder
         do { try persist() }
         catch { status = "Could not save recorder settings." }
@@ -159,6 +178,9 @@ enum ViewMode: String, CaseIterable, Identifiable {
 
     func setMode(_ mode: ViewMode) {
         self.mode = mode
+        if mode == .recordings, let camera = selectedCamera, let recorder = recorder(for: camera) {
+            useRecordingClock(configuredClock(for: recorder))
+        }
         if mode != .live { stopLive() }
         if mode != .recordings { playbackID = UUID(); playbackStreamNote = nil; playbackPlayer.stop() }
     }
@@ -202,6 +224,7 @@ enum ViewMode: String, CaseIterable, Identifiable {
 
     func selectCamera(_ camera: Camera) {
         if selectedCamera?.id != camera.id, mode == .recordings {
+            if let recorder = recorder(for: camera) { useRecordingClock(configuredClock(for: recorder)) }
             invalidateRecordings()
             status = "Search recordings for this camera."
         }
@@ -250,8 +273,27 @@ enum ViewMode: String, CaseIterable, Identifiable {
         playbackPlayer.stop()
     }
 
+    private func configuredClock(for recorder: Recorder) -> RecordingClock {
+        RecordingClock.resolve(setting: recorder.recordingTimeSetting,
+                               timeZoneID: recorder.recordingTimeZoneID,
+                               recentEnd: nil, now: Date(), previous: recorderClocks[recorder.id])
+    }
+
+    private func useRecordingClock(_ clock: RecordingClock) {
+        guard recordingClock != clock else { return }
+        let oldCalendar = recordingClock.calendar
+        let newCalendar = clock.calendar
+        let startParts = oldCalendar.dateComponents([.year, .month, .day], from: startDate)
+        let endParts = oldCalendar.dateComponents([.year, .month, .day], from: endDate)
+        recordingClock = clock
+        startDate = newCalendar.date(from: startParts) ?? startDate
+        endDate = newCalendar.date(from: endParts) ?? endDate
+        selectedTime = startDate
+    }
+
     var timelineEnd: Date {
-        Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: endDate)) ?? endDate
+        recordingClock.calendar.date(byAdding: .day, value: 1,
+                                     to: recordingClock.calendar.startOfDay(for: endDate)) ?? endDate
     }
 
     private func invalidateRecordings() {
@@ -265,7 +307,7 @@ enum ViewMode: String, CaseIterable, Identifiable {
     }
 
     func setStartDate(_ date: Date) {
-        let calendar = Calendar.current
+        let calendar = recordingClock.calendar
         startDate = calendar.startOfDay(for: date)
         let latest = calendar.date(byAdding: .day, value: 6, to: startDate) ?? startDate
         endDate = min(max(endDate, startDate), latest)
@@ -274,7 +316,7 @@ enum ViewMode: String, CaseIterable, Identifiable {
     }
 
     func setEndDate(_ date: Date) {
-        let calendar = Calendar.current
+        let calendar = recordingClock.calendar
         let latest = calendar.date(byAdding: .day, value: 6, to: startDate) ?? startDate
         endDate = min(max(calendar.startOfDay(for: date), startDate), latest)
         invalidateRecordings()
@@ -289,7 +331,6 @@ enum ViewMode: String, CaseIterable, Identifiable {
         }
         let requestID = UUID()
         searchID = requestID
-        let firstDate = startDate, lastDate = endDate
         playbackID = UUID()
         playbackStreamNote = nil
         playbackPlayer.stop()
@@ -298,14 +339,39 @@ enum ViewMode: String, CaseIterable, Identifiable {
         status = "Searching recordings…"
         defer { if searchID == requestID { isSearching = false } }
         do {
-            guard let days = RecordingWindow.days(start: firstDate, end: lastDate) else {
+            var recentEnd: Date?
+            if (recorder.recordingTimeSetting ?? .automatic) == .automatic {
+                status = "Checking recorder time…"
+                let now = Date()
+                for day in RecordingClock.probeDays(now: now) {
+                    let probe: [Recording]
+                    do {
+                        probe = try await ISAPIClient.search(recorder: recorder, camera: camera,
+                                                             password: password, on: day, clock: .utc)
+                    } catch { break }
+                    guard searchID == requestID else { return }
+                    if let lastEnd = probe.map(\.end).max(),
+                       RecordingClock.infer(lastEnd: lastEnd, now: Date(), queryDay: day) != nil {
+                        recentEnd = lastEnd
+                        break
+                    }
+                }
+            }
+            let clock = RecordingClock.resolve(setting: recorder.recordingTimeSetting,
+                                               timeZoneID: recorder.recordingTimeZoneID,
+                                               recentEnd: recentEnd, now: Date(),
+                                               previous: recorderClocks[recorder.id])
+            recorderClocks[recorder.id] = clock
+            useRecordingClock(clock)
+            guard let days = RecordingWindow.days(start: startDate, end: endDate, calendar: clock.calendar) else {
                 status = "Choose no more than seven calendar days."
                 return
             }
             var found: [Recording] = []
             for (index, day) in days.enumerated() {
                 status = "Searching day \(index + 1) of \(days.count)…"
-                found += try await ISAPIClient.search(recorder: recorder, camera: camera, password: password, on: day)
+                found += try await ISAPIClient.search(recorder: recorder, camera: camera, password: password, on: day,
+                                                      clock: clock)
                 guard searchID == requestID else { return }
             }
             recordings = Array(Set(found)).sorted { $0.start < $1.start }
@@ -324,7 +390,9 @@ enum ViewMode: String, CaseIterable, Identifiable {
         }
         selectedTime = target.time
         let offset = target.time.timeIntervalSince(target.recording.start)
-        let playbackURI = offset > 0 ? RecordingPlayback.resume(target.recording.playbackURI, elapsedSeconds: offset) : target.recording.playbackURI
+        let clock = recordingClock
+        let playbackURI = offset > 0 ? RecordingPlayback.resume(target.recording.playbackURI, elapsedSeconds: offset,
+                                                                clock: clock) : target.recording.playbackURI
         guard let playbackURI else {
             status = "This recorder cannot seek within that segment."
             return
@@ -340,7 +408,11 @@ enum ViewMode: String, CaseIterable, Identifiable {
         playbackID = requestID
         playbackStreamNote = nil
         playbackPlayer.onPlaybackTime = { [weak self] seconds in
-            self?.selectedTime = min(target.time.addingTimeInterval(seconds), target.recording.end)
+            guard let self else { return }
+            self.selectedTime = min(target.time.addingTimeInterval(seconds), target.recording.end)
+            if self.status == "Opening recording…" || self.status == "Buffering recording…" {
+                self.status = "Playing recording…"
+            }
         }
         playbackPlayer.onRecovery = { [weak self] attempt in
             guard let self, self.playbackID == requestID else { return }
@@ -358,6 +430,10 @@ enum ViewMode: String, CaseIterable, Identifiable {
         playbackPlayer.onResumed = { [weak self] in
             self?.status = "Playback resumed."
         }
+        playbackPlayer.onBuffering = { [weak self] in
+            guard let self, self.playbackID == requestID else { return }
+            self.status = "Buffering recording…"
+        }
         playbackPlayer.onCompleted = { [weak self] in
             guard let self else { return }
             self.selectedTime = min(target.recording.end, self.timelineEnd.addingTimeInterval(-1))
@@ -368,14 +444,14 @@ enum ViewMode: String, CaseIterable, Identifiable {
         playbackPlayer.onFailure = { [weak self] in
             self?.status = "The recorder could not resume this segment. Select another time to retry."
         }
-        status = playbackPlayer.play(url, recoverRecording: true) ? "Playing recording…" : "Could not start playback."
+        status = playbackPlayer.play(url, recoverRecording: true, clock: clock) ? "Opening recording…" : "Could not start playback."
     }
 
     private func findRecordedSubstream(recorder: Recorder, camera: Camera, password: String,
                                        target: (recording: Recording, time: Date), requestID: UUID) async {
         let matches: [Recording]
         do { matches = try await ISAPIClient.search(recorder: recorder, camera: camera, password: password,
-                                                   on: target.time, quality: .sub) }
+                                                   on: target.time, quality: .sub, clock: recordingClock) }
         catch {
             if playbackID == requestID { playbackStreamNote = "Could not check recorded substream" }
             return
@@ -387,7 +463,8 @@ enum ViewMode: String, CaseIterable, Identifiable {
             return
         }
         let offset = target.time.timeIntervalSince(match.start)
-        let uri = offset > 0 ? RecordingPlayback.resume(match.playbackURI, elapsedSeconds: offset) : match.playbackURI
+        let uri = offset > 0 ? RecordingPlayback.resume(match.playbackURI, elapsedSeconds: offset,
+                                                       clock: recordingClock) : match.playbackURI
         guard let uri, let authenticated = CameraURLs.authenticated(uri, expectedHost: recorder.host,
                                                                      username: recorder.username, password: password,
                                                                      port: recorder.rtspPort) else { return }

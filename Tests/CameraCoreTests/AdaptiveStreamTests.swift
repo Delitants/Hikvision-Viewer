@@ -54,28 +54,55 @@ final class AdaptiveStreamTests: XCTestCase {
         XCTAssertEqual(streams.quality, .main)
     }
 
-    func testLiveViewStartsOnSubstreamAndFallsBackWhenItNeverDisplaysVideo() throws {
+    func testLiveViewKeepsSubstreamThroughRepeatedSlowStarts() throws {
         let main = try XCTUnwrap(URL(string: "rtsp://192.0.2.1/Streaming/Channels/101"))
         let sub = try XCTUnwrap(URL(string: "rtsp://192.0.2.1/Streaming/Channels/102"))
         var streams = LiveStreamSelection(main: main, sub: sub)
 
         XCTAssertEqual(streams.quality, .sub)
         XCTAssertEqual(streams.url, sub)
-        XCTAssertEqual(streams.retry(attempt: 1), main)
+        for _ in 1...4 { XCTAssertEqual(streams.retry(after: .playing), sub) }
+        XCTAssertEqual(streams.quality, .sub)
+    }
+
+    func testLiveViewTriesMainAfterTwoActualSubstreamFailures() throws {
+        let main = try XCTUnwrap(URL(string: "rtsp://192.0.2.1/Streaming/Channels/101"))
+        let sub = try XCTUnwrap(URL(string: "rtsp://192.0.2.1/Streaming/Channels/102"))
+        var streams = LiveStreamSelection(main: main, sub: sub)
+
+        XCTAssertEqual(streams.retry(after: .failed), sub)
+        XCTAssertEqual(streams.retry(after: .ended), main)
         XCTAssertEqual(streams.quality, .main)
     }
 
-    func testLiveViewRetriesWorkingSubstreamBeforeFallingBackAfterRepeatedStalls() throws {
+    func testLiveViewKeepsWorkingSubstreamThroughIntermittentFailures() throws {
         let main = try XCTUnwrap(URL(string: "rtsp://192.0.2.1/Streaming/Channels/101"))
         let sub = try XCTUnwrap(URL(string: "rtsp://192.0.2.1/Streaming/Channels/102"))
         var streams = LiveStreamSelection(main: main, sub: sub)
 
         streams.displayedFrame()
-        XCTAssertEqual(streams.retry(attempt: 1), sub)
+        XCTAssertEqual(streams.retry(after: .playing), sub)
+        XCTAssertEqual(streams.retry(after: .failed), sub)
+        XCTAssertEqual(streams.retry(after: .failed), sub)
+        XCTAssertEqual(streams.quality, .sub)
+    }
+
+    func testSlowSubstreamStartsAndLaterStallsWithoutSwitchingToMain() throws {
+        let main = try XCTUnwrap(URL(string: "rtsp://192.0.2.1/Streaming/Channels/101"))
+        let sub = try XCTUnwrap(URL(string: "rtsp://192.0.2.1/Streaming/Channels/102"))
+        var streams = LiveStreamSelection(main: main, sub: sub)
+        var recovery = PlaybackRecovery(now: 0, duration: nil, finishOnEnded: false, startupGrace: 12)
+
+        let slowStart = recovery.observe(now: 13, mediaTime: 0, pictures: 0, state: .playing)
+        guard case .retry = slowStart.action else { return XCTFail("Slow start should reconnect") }
+        XCTAssertEqual(streams.retry(after: .playing), sub)
+
+        let firstFrame = recovery.observe(now: 15, mediaTime: 0, pictures: 4, state: .playing)
+        XCTAssertNotNil(firstFrame.progress)
         streams.displayedFrame()
-        XCTAssertEqual(streams.retry(attempt: 2), main)
-        XCTAssertEqual(streams.quality, .main)
-        XCTAssertEqual(streams.retry(attempt: 3), main)
+        let interrupted = recovery.observe(now: 28, mediaTime: 13, pictures: 4, state: .playing)
+        guard case .retry = interrupted.action else { return XCTFail("Frozen video should reconnect") }
+        XCTAssertEqual(streams.retry(after: .playing), sub)
     }
 
     func testLiveViewCanStartOnMainStreamWhenSelected() throws {
@@ -84,7 +111,7 @@ final class AdaptiveStreamTests: XCTestCase {
 
         XCTAssertEqual(streams.quality, .main)
         XCTAssertEqual(streams.url, main)
-        XCTAssertEqual(streams.retry(attempt: 1), main)
+        XCTAssertEqual(streams.retry(after: .failed), main)
     }
 
     func testSmoothLiveBufferNeverShrinksOnReconnectAndHasBoundedDelay() {

@@ -23,6 +23,7 @@ struct RecordingTimelineView: View {
     let start: Date
     let end: Date
     let recordings: [Recording]
+    let timeZone: TimeZone
     @Binding var selectedTime: Date
     let onSeek: (Date) -> Void
     @State private var span: TimeInterval = 86400
@@ -30,10 +31,19 @@ struct RecordingTimelineView: View {
     @State private var positionDate = Date()
     @State private var positionClock = "00:00:00"
 
+    private func label(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "MM/dd/yyyy, h:mm:ss a"
+        return formatter.string(from: date)
+    }
+
     private var position: Date? {
         let values = positionClock.split(separator: ":").compactMap { Int($0) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
         guard values.count == 3, (0...23).contains(values[0]), (0...59).contains(values[1]), (0...59).contains(values[2]),
-              let time = Calendar.current.date(bySettingHour: values[0], minute: values[1], second: values[2], of: positionDate),
+              let time = calendar.date(bySettingHour: values[0], minute: values[1], second: values[2], of: positionDate),
               time >= start, time < end else { return nil }
         return time
     }
@@ -58,11 +68,11 @@ struct RecordingTimelineView: View {
             .overlay(alignment: .center) {
                 Button {
                     positionDate = selectedTime
-                    let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"
+                    let formatter = DateFormatter(); formatter.timeZone = timeZone; formatter.dateFormat = "HH:mm:ss"
                     positionClock = formatter.string(from: selectedTime)
                     showingPosition = true
                 } label: {
-                    Text(selectedTime.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute().second()))
+                    Text(label(for: selectedTime))
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(Color(red: 0.65, green: 0.08, blue: 0.12), in: Capsule())
@@ -80,10 +90,12 @@ struct RecordingTimelineView: View {
                                 .disabled(position == nil || recordings.isEmpty).keyboardShortcut(.defaultAction)
                         }
                     }.padding(18).frame(width: 280)
+                        .environment(\.timeZone, timeZone)
                         .background(Color(nsColor: .windowBackgroundColor))
                 }
             }
-            TimelineRuler(start: start, end: end, recordings: recordings, selectedTime: $selectedTime, span: $span, onSeek: onSeek)
+            TimelineRuler(start: start, end: end, recordings: recordings, timeZone: timeZone,
+                          selectedTime: $selectedTime, span: $span, onSeek: onSeek)
                 .frame(height: 94)
         }
         .background(Color(white: 0.055))
@@ -95,13 +107,14 @@ private struct TimelineRuler: NSViewRepresentable {
     let start: Date
     let end: Date
     let recordings: [Recording]
+    let timeZone: TimeZone
     @Binding var selectedTime: Date
     @Binding var span: TimeInterval
     let onSeek: (Date) -> Void
 
     func makeNSView(context: Context) -> TimelineRulerView { TimelineRulerView() }
     func updateNSView(_ view: TimelineRulerView, context: Context) {
-        view.start = start; view.end = end; view.recordings = recordings; view.span = span
+        view.start = start; view.end = end; view.recordings = recordings; view.span = span; view.timeZone = timeZone
         if !view.isScrubbing { view.selectedTime = selectedTime }
         view.onPreview = { selectedTime = $0 }
         view.onSeek = onSeek
@@ -113,6 +126,7 @@ private struct TimelineRuler: NSViewRepresentable {
 private final class TimelineRulerView: NSView {
     var start = Date(), end = Date().addingTimeInterval(86400), selectedTime = Date()
     var recordings: [Recording] = []
+    var timeZone: TimeZone = .current
     var span: TimeInterval = 86400
     var onPreview: ((Date) -> Void)?
     var onSeek: ((Date) -> Void)?
@@ -145,10 +159,12 @@ private final class TimelineRulerView: NSView {
             color.setFill(); NSRect(x: left, y: 48, width: right - left, height: 22).fill()
         }
         let step = scale.tickInterval(width: width)
-        let origin = Calendar.current.startOfDay(for: scale.center)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let origin = calendar.startOfDay(for: scale.center)
         let lower = scale.center.addingTimeInterval(-scale.span / 2)
         var tick = origin.addingTimeInterval(floor(lower.timeIntervalSince(origin) / step) * step)
-        let format = DateFormatter(); format.dateFormat = step >= 86400 ? "MMM d" : (step < 60 ? "HH:mm:ss" : "HH:mm")
+        let format = DateFormatter(); format.timeZone = timeZone; format.dateFormat = step >= 86400 ? "MMM d" : (step < 60 ? "HH:mm:ss" : "HH:mm")
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular), .foregroundColor: NSColor(white: 0.7, alpha: 1)]
         while tick <= scale.center.addingTimeInterval(scale.span / 2) {
             let x = scale.fraction(for: tick) * width
@@ -216,7 +232,13 @@ private final class TimelineRulerView: NSView {
     override func accessibilityValue() -> Any? { selectedTime.timeIntervalSince(start) }
     override func accessibilityMinValue() -> Any? { 0 }
     override func accessibilityMaxValue() -> Any? { max(0, end.timeIntervalSince(start) - 1) }
-    override func accessibilityValueDescription() -> String? { selectedTime.formatted(date: .abbreviated, time: .standard) }
+    override func accessibilityValueDescription() -> String? {
+        let formatter = DateFormatter()
+        formatter.timeZone = timeZone
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .medium
+        return formatter.string(from: selectedTime)
+    }
     override func setAccessibilityValue(_ value: Any?) {
         guard let value = value as? NSNumber else { return }
         preview(start.addingTimeInterval(value.doubleValue)); if !recordings.isEmpty { onSeek?(selectedTime) }

@@ -11,7 +11,7 @@ cp "$project_dir/Assets/AppIcon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
 
 CLANG_MODULE_CACHE_PATH="$project_dir/.cache/clang" xcrun swiftc \
   -disable-sandbox -O -target arm64-apple-macos13.0 \
-  -sdk "$(xcrun --show-sdk-path)" \
+  -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
   -import-objc-header "$project_dir/Sources/CameraApp/VLC-Bridging.h" \
   -I "$vlc_root/include" -L "$vlc_root/lib" \
   -Xlinker -rpath -Xlinker "$vlc_root/lib" \

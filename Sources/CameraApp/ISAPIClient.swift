@@ -60,7 +60,7 @@ enum ISAPIClient {
     }
 
     static func search(recorder: Recorder, camera: Camera, password: String, on day: Date,
-                       quality: StreamQuality = .main) async throws -> [Recording] {
+                       quality: StreamQuality = .main, clock: RecordingClock = .utc) async throws -> [Recording] {
         guard !recorder.host.isEmpty, (1...65535).contains(recorder.httpPort) else { throw ISAPIError.invalidAddress }
         var components = URLComponents()
         components.scheme = recorder.useHTTPS ? "https" : "http"
@@ -69,7 +69,7 @@ enum ISAPIClient {
         components.path = "/ISAPI/ContentMgmt/search"
         guard let url = components.url else { throw ISAPIError.invalidAddress }
 
-        let calendar = Calendar.current
+        let calendar = clock.calendar
         let start = calendar.startOfDay(for: day)
         guard let end = calendar.date(byAdding: .day, value: 1, to: start) else { throw ISAPIError.invalidAddress }
         let auth = RecorderAuth(username: recorder.username, password: password)
@@ -85,7 +85,7 @@ enum ISAPIClient {
             request.httpMethod = "POST"
             request.setValue("application/xml", forHTTPHeaderField: "Content-Type")
             request.httpBody = RecordingSearch.request(channel: camera.channelNumber, start: start, end: end,
-                                                       position: position, quality: quality)
+                                                       position: position, quality: quality, clock: clock)
             let (data, response): (Data, URLResponse)
             do { (data, response) = try await session.data(for: request) }
             catch {
@@ -95,13 +95,13 @@ enum ISAPIClient {
             guard let http = response as? HTTPURLResponse else { throw ISAPIError.invalidAddress }
             if http.statusCode == 401 { throw ISAPIError.unauthorized }
             guard http.statusCode == 200 else {
-                do { _ = try RecordingSearch.parse(data) }
+                do { _ = try RecordingSearch.parse(data, clock: clock) }
                 catch let error as RecordingSearch.ParseError {
                     if case .device = error { throw error }
                 } catch {}
                 throw ISAPIError.http(http.statusCode)
             }
-            let batch = try RecordingSearch.parse(data)
+            let batch = try RecordingSearch.parse(data, clock: clock)
             all.append(contentsOf: batch)
             if batch.count < 100 { break }
         }

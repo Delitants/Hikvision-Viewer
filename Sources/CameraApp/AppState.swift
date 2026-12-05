@@ -8,6 +8,14 @@ enum ViewMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum RecorderCredentialStatus { case available, missing, unavailable }
+
+struct RecordingDownloadNotice: Identifiable {
+    let id = UUID()
+    let title: String
+    let detail: String
+}
+
 @MainActor final class AppState: ObservableObject {
     @Published var recorders: [Recorder] = []
     @Published var selectedCamera: Camera?
@@ -25,8 +33,11 @@ enum ViewMode: String, CaseIterable, Identifiable {
     @Published var isSearching = false
     @Published var isDiscovering = false
     @Published var discoveredHosts: [String] = []
+    @Published private(set) var discoveredHikvisionDevices: [DiscoveredHikvisionDevice] = []
     @Published var status = "Select a camera to begin."
     @Published var playbackStreamNote: String?
+    @Published private(set) var downloadProgress: RecordingDownloadProgress?
+    @Published var downloadNotice: RecordingDownloadNotice?
 
     let players: [VLCPlayer] = (0..<4).map { _ in VLCPlayer() }
     let playbackPlayer = VLCPlayer()
@@ -34,6 +45,7 @@ enum ViewMode: String, CaseIterable, Identifiable {
     private var recorderClocks: [String: RecordingClock] = [:]
     private var searchID = UUID()
     private var playbackID = UUID()
+    private var downloadTask: Task<Void, Never>?
 
     private static var settingsURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -74,23 +86,23 @@ enum ViewMode: String, CaseIterable, Identifiable {
     }
 
     func recorder(for camera: Camera) -> Recorder? { recorders.first { $0.id == camera.recorderID } }
-    func hasPassword(for camera: Camera) async -> Bool {
-        if passwords[camera.recorderID] != nil { return true }
+    func loadCredentials(for recorderID: String) async -> RecorderCredentialStatus {
+        if passwords[recorderID] != nil { return .available }
         status = "Unlocking recorder password in Keychain…"
-        let recorderID = camera.recorderID
-        let password = await Task.detached(priority: .userInitiated) {
-            SecretStore.password(for: recorderID)
-        }.value
-        if let password, passwords[recorderID] == nil { passwords[recorderID] = password }
-        // The user may enter credentials while Keychain is still answering.
-        return passwords[recorderID] != nil
+        do {
+            let password = try await SecretStore.shared.password(for: recorderID)
+            if passwords[recorderID] == nil { passwords[recorderID] = password }
+            return passwords[recorderID] == nil ? .missing : .available
+        } catch {
+            if passwords[recorderID] != nil { return .available }
+            status = error.localizedDescription
+            return .unavailable
+        }
     }
 
     func saveCredentials(username: String, password: String, for recorder: Recorder) async throws {
         let recorderID = recorder.id
-        try await Task.detached(priority: .userInitiated) {
-            try SecretStore.save(password, for: recorderID)
-        }.value
+        try await SecretStore.shared.save(password, for: recorderID)
         passwords[recorderID] = password
         let updated = Recorder(id: recorder.id, name: recorder.name, host: recorder.host, username: username,
                                httpPort: recorder.httpPort, rtspPort: recorder.rtspPort, useHTTPS: recorder.useHTTPS,
@@ -153,11 +165,37 @@ enum ViewMode: String, CaseIterable, Identifiable {
     }
 
     func discover() async {
+        guard !isDiscovering else { return }
         isDiscovering = true
-        status = "Searching the LAN for ONVIF devices…"
-        discoveredHosts = await LANDiscovery.search()
-        isDiscovering = false
-        status = discoveredHosts.isEmpty ? "No ONVIF devices found. You can add an address manually." : "Found \(discoveredHosts.count) devices."
+        defer { isDiscovering = false }
+        status = "Searching the local network…"
+        async let onvif = LANDiscovery.search()
+        async let sadp = SADPDiscovery.search()
+        let (hosts, hikvision) = await (onvif, sadp)
+        let hikvisionAddresses = Set(hikvision.compactMap(\.device.address))
+        discoveredHosts = hosts.filter { !hikvisionAddresses.contains($0) }
+        discoveredHikvisionDevices = sortedDiscovery(hikvision)
+        let count = discoveredHosts.count + hikvision.count
+        status = count == 0
+            ? "No devices replied. Check the camera connection and Hikvision Viewer’s Local Network access."
+            : "Found \(count) \(count == 1 ? "device" : "devices")."
+    }
+
+    func updateDiscovery(_ found: DiscoveredHikvisionDevice) {
+        var devices = discoveredHikvisionDevices.filter { $0.id != found.id }
+        devices.append(found)
+        discoveredHikvisionDevices = sortedDiscovery(devices)
+        if let address = found.device.address { discoveredHosts.removeAll { $0 == address } }
+    }
+
+    private func sortedDiscovery(_ devices: [DiscoveredHikvisionDevice]) -> [DiscoveredHikvisionDevice] {
+        devices.sorted { left, right in
+            let leftInactive = left.device.activation == .inactive
+            let rightInactive = right.device.activation == .inactive
+            if leftInactive != rightInactive { return leftInactive }
+            let order = left.device.model.localizedStandardCompare(right.device.model)
+            return order == .orderedSame ? left.id < right.id : order == .orderedAscending
+        }
     }
 
     private func replace(_ recorder: Recorder) {
@@ -486,10 +524,37 @@ enum ViewMode: String, CaseIterable, Identifiable {
         status = "Playback stopped."
     }
 
-    func openLocalVideo(_ url: URL) {
-        setMode(.recordings)
-        playbackID = UUID()
-        playbackStreamNote = nil
-        status = playbackPlayer.play(url) ? "Playing local video." : "Could not open the video file."
+    func download(_ parts: [RecordingDownloadPart], camera: Camera, to url: URL) throws {
+        guard downloadTask == nil, let recorder = recorder(for: camera),
+              let password = passwords[recorder.id] else { throw RecordingExportError.connectFirst }
+        let destination = try RecordingExportDestination(url: url)
+        let streams = try parts.map { part in
+            guard let stream = CameraURLs.authenticated(part.playbackURI, expectedHost: recorder.host,
+                                                        username: recorder.username, password: password, port: recorder.rtspPort) else {
+                throw RecordingExportError.unexpectedSource
+            }
+            return RecordingDownloadPart(start: part.start, end: part.end, playbackURI: stream)
+        }
+        downloadProgress = .starting
+        downloadTask = Task { [weak self] in
+            defer {
+                self?.downloadProgress = nil
+                self?.downloadTask = nil
+            }
+            do {
+                try await RecordingExporter.save(streams, to: destination) { [weak self] progress in
+                    self?.downloadProgress = progress
+                }
+                self?.downloadNotice = RecordingDownloadNotice(title: "Recording Saved", detail: url.lastPathComponent)
+            } catch is CancellationError {
+                return
+            } catch {
+                self?.downloadNotice = RecordingDownloadNotice(title: "Download Failed", detail: error.localizedDescription)
+            }
+        }
+    }
+
+    func cancelDownload() {
+        downloadTask?.cancel()
     }
 }

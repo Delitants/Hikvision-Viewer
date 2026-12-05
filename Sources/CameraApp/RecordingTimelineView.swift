@@ -9,13 +9,24 @@ struct RecordingPlaybackControls: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            if player.isActive && player.streamQuality == .sub { Text("Substream").font(.caption).foregroundStyle(.secondary) }
-            if player.isBuffering { ProgressView().controlSize(.small); Text("Buffering…").font(.caption) }
             Button(player.isActive && !player.isPaused ? "Pause" : "Play",
                    systemImage: player.isActive && !player.isPaused ? "pause.fill" : "play.fill", action: onPlayPause)
+                .buttonStyle(.borderedProminent)
                 .disabled(!hasRecordings && !player.isActive)
-            Button("Stop", systemImage: "stop.fill", action: onStop).disabled(!player.isActive)
+            Button("Stop", systemImage: "stop.fill", action: onStop)
+                .buttonStyle(.bordered)
+                .disabled(!player.isActive)
+            if player.isBuffering {
+                ProgressView().controlSize(.small)
+                    .accessibilityHidden(true)
+                Text("Buffering…").font(.callout).foregroundStyle(.secondary)
+            } else if player.isActive {
+                Text(player.isPaused ? "Paused" : "Playing")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
         }
+        .controlSize(.large)
     }
 }
 
@@ -50,21 +61,30 @@ struct RecordingTimelineView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Label("Recorded video", systemImage: "rectangle.fill").font(.caption).foregroundStyle(.white.opacity(0.8))
+            HStack(spacing: 10) {
+                Label {
+                    Text("Recorded video")
+                } icon: {
+                    Image(systemName: "rectangle.fill").foregroundStyle(Color(nsColor: .recordingBand))
+                }
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.86))
                 if recordings.contains(where: { $0.kind == .event }) {
                     Label("Event", systemImage: "rectangle.fill").font(.caption).foregroundStyle(.orange)
                 }
                 Spacer(minLength: 8)
-                Button { span = min(7 * 86400, span * 2) } label: { Image(systemName: "minus.magnifyingglass").frame(width: 30, height: 28) }
-                    .foregroundStyle(.white.opacity(0.9))
+                Button { span = min(7 * 86400, span * 2) } label: {
+                    zoomIcon("minus.magnifyingglass")
+                }
                     .disabled(span >= 7 * 86400).help("Zoom out timeline").accessibilityLabel("Zoom out timeline")
-                Button { span = max(300, span / 2) } label: { Image(systemName: "plus.magnifyingglass").frame(width: 30, height: 28) }
-                    .foregroundStyle(.white.opacity(0.9))
+                Button { span = max(300, span / 2) } label: {
+                    zoomIcon("plus.magnifyingglass")
+                }
                     .disabled(span <= 300).help("Zoom in timeline").accessibilityLabel("Zoom in timeline")
             }
-            .buttonStyle(.borderless)
-            .padding(.horizontal, 10).padding(.top, 6)
+            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
             .overlay(alignment: .center) {
                 Button {
                     positionDate = selectedTime
@@ -72,13 +92,17 @@ struct RecordingTimelineView: View {
                     positionClock = formatter.string(from: selectedTime)
                     showingPosition = true
                 } label: {
-                    Text(label(for: selectedTime))
-                        .font(.system(.caption, design: .monospaced).weight(.semibold))
-                        .padding(.horizontal, 10).padding(.vertical, 5)
+                    Label(label(for: selectedTime), systemImage: "clock")
+                        .font(.system(.callout, design: .monospaced).weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 32)
                         .background(Color(red: 0.65, green: 0.08, blue: 0.12), in: Capsule())
                         .foregroundStyle(.white)
                 }
-                .buttonStyle(.plain).accessibilityLabel("Go to playback time")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Go to playback time")
+                .accessibilityValue(label(for: selectedTime))
+                .help("Go to a time in the selected dates")
                 .popover(isPresented: $showingPosition) {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Go to time").font(.headline)
@@ -87,6 +111,7 @@ struct RecordingTimelineView: View {
                         HStack {
                             Spacer()
                             Button("Go") { if let position { selectedTime = position; onSeek(position); showingPosition = false } }
+                                .buttonStyle(.borderedProminent)
                                 .disabled(position == nil || recordings.isEmpty).keyboardShortcut(.defaultAction)
                         }
                     }.padding(18).frame(width: 280)
@@ -99,7 +124,15 @@ struct RecordingTimelineView: View {
                 .frame(height: 94)
         }
         .background(Color(white: 0.055))
-        .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+
+    private func zoomIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(.white.opacity(0.9))
+            .frame(width: 38, height: 34)
+            .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
     }
 }
 
@@ -151,7 +184,7 @@ private final class TimelineRulerView: NSView {
             guard right > left else { continue }
             let color: NSColor
             switch recording.kind {
-            case .continuous: color = NSColor(red: 0.12, green: 0.46, blue: 0.83, alpha: 1)
+            case .continuous: color = .recordingBand
             case .event: color = .systemOrange
             case .manual: color = .systemGreen
             case .unknown: color = NSColor(white: 0.45, alpha: 1)
@@ -165,7 +198,10 @@ private final class TimelineRulerView: NSView {
         let lower = scale.center.addingTimeInterval(-scale.span / 2)
         var tick = origin.addingTimeInterval(floor(lower.timeIntervalSince(origin) / step) * step)
         let format = DateFormatter(); format.timeZone = timeZone; format.dateFormat = step >= 86400 ? "MMM d" : (step < 60 ? "HH:mm:ss" : "HH:mm")
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular), .foregroundColor: NSColor(white: 0.7, alpha: 1)]
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor(white: 0.82, alpha: 1)
+        ]
         while tick <= scale.center.addingTimeInterval(scale.span / 2) {
             let x = scale.fraction(for: tick) * width
             if x >= 0 && x <= width {
@@ -246,4 +282,8 @@ private final class TimelineRulerView: NSView {
     override func accessibilityPerformIncrement() -> Bool { preview(selectedTime.addingTimeInterval(60)); if !recordings.isEmpty { onSeek?(selectedTime) }; return true }
     override func accessibilityPerformDecrement() -> Bool { preview(selectedTime.addingTimeInterval(-60)); if !recordings.isEmpty { onSeek?(selectedTime) }; return true }
     deinit { wheelSeek?.invalidate() }
+}
+
+private extension NSColor {
+    static let recordingBand = NSColor(red: 0.12, green: 0.46, blue: 0.83, alpha: 1)
 }

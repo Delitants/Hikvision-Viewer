@@ -5,15 +5,26 @@ final class VLCEnvironment {
     static let shared = VLCEnvironment()
     let instance: OpaquePointer?
 
-    private init() {
-        let root = "/Applications/VLC.app/Contents/MacOS"
-        let plugins = root + "/plugins"
-        guard FileManager.default.fileExists(atPath: plugins) else {
-            instance = nil
-            return
-        }
+    private static let plugins = "/Applications/VLC.app/Contents/MacOS/plugins"
+    private static let hasPlugins: Bool = {
+        guard FileManager.default.fileExists(atPath: plugins) else { return false }
         setenv("VLC_PLUGIN_PATH", plugins, 1)
-        instance = libvlc_new(0, nil)
+        return true
+    }()
+    static let hasStreamOutputStats = FileManager.default.fileExists(atPath: "\(plugins)/libstream_out_stats_plugin.dylib")
+
+    private init() {
+        instance = Self.hasPlugins ? libvlc_new(0, nil) : nil
+    }
+
+    static func makeExportInstance() -> OpaquePointer? {
+        guard hasPlugins else { return nil }
+        return "--quiet".withCString { quiet in
+            "--ignore-config".withCString { clean in
+                let args: [UnsafePointer<CChar>?] = [quiet, clean]
+                return args.withUnsafeBufferPointer { libvlc_new(2, $0.baseAddress) }
+            }
+        }
     }
 
     deinit {
@@ -76,7 +87,7 @@ enum LiveVideoState { case buffering, playing }
     }
 
     @discardableResult func play(_ url: URL, recoverRecording: Bool = false, clock: RecordingClock = .utc,
-                                 cacheMilliseconds: Int = 3_000) -> Bool {
+                                 cacheMilliseconds: Int? = nil) -> Bool {
         monitor?.invalidate()
         monitor = nil
         recordingURL = recoverRecording ? url : nil
@@ -90,7 +101,10 @@ enum LiveVideoState { case buffering, playing }
         recovery = recoverRecording ? PlaybackRecovery(now: ProcessInfo.processInfo.systemUptime,
                                                        duration: RecordingPlayback.duration(url, clock: clock)) : nil
         isPaused = false
-        let started = start(url, cacheMilliseconds: cacheMilliseconds)
+        // A timeline jump opens a new stream. Use a short initial buffer for recordings;
+        // the recovery policy supplies a larger buffer if the connection stalls.
+        let initialCache = cacheMilliseconds ?? (recoverRecording ? 750 : 3_000)
+        let started = start(url, cacheMilliseconds: initialCache)
         isActive = started
         isBuffering = started
         if started {
